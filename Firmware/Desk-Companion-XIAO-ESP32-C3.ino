@@ -47,6 +47,9 @@ String wifiSSID, wifiPassword, wifiSSID2, wifiPassword2, weatherKey, cityLabel =
 String apSSID, adminSecret; // adminSecret retained only for OTA authentication
 float weatherLat = 0.0f, weatherLon = 0.0f;
 int utcOffsetSeconds = 0;
+bool clockTimezoneReady = false;
+bool clockTimezoneAttempted = false;
+unsigned long clockTimezoneAttempt = 0;
 bool weatherConfigured = false, otaStarted = false, portalReady = false;
 bool setupRequired = false; // Remains true until Wi-Fi is connected and setup completes
 unsigned long setupConnectedAt = 0;
@@ -547,6 +550,37 @@ void drawWiFiRecoveryScreen() {
 // SETUP - RUNS ONCE
 // ==================================================
 // Initialize hardware, load saved settings and start connecting to Wi-Fi.
+// Look up the internet connection's timezone without a weather API key.
+// NTP supplies the actual time; this service supplies only the UTC offset.
+void syncClockTimezone() {
+  const unsigned long interval = clockTimezoneReady ? 3600000UL : 60000UL;
+  if (clockTimezoneAttempted && millis() - clockTimezoneAttempt < interval) return;
+  clockTimezoneAttempted = true;
+  clockTimezoneAttempt = millis();
+  HTTPClient http;
+  http.setConnectTimeout(2500);
+  http.setTimeout(2500);
+  if (!http.begin("http://ip-api.com/json/?fields=status,offset")) return;
+  if (http.GET() == 200) {
+    JsonDocument doc;
+    if (!deserializeJson(doc, http.getString()) &&
+        doc["status"].as<String>() == "success" && doc["offset"].is<int>()) {
+      const int offset = doc["offset"].as<int>();
+      if (offset >= -43200 && offset <= 50400) {
+        if (!clockTimezoneReady || offset != utcOffsetSeconds) {
+          utcOffsetSeconds = offset;
+          timeClient.setTimeOffset(offset);
+          prefs.putInt("utcOffset", offset);
+          prefs.putBool("clockTZReady", true);
+        }
+        clockTimezoneReady = true;
+        Serial.println("Clock timezone updated");
+      }
+    }
+  }
+  http.end();
+}
+
 void setup() {
   Serial.begin(115200);
   pinMode(TTP_PIN, INPUT_PULLDOWN);
@@ -585,6 +619,7 @@ void setup() {
   utcOffsetSeconds = prefs.getInt("utcOffset", 0);
   weatherConfigured = weatherKey.length() > 0 && cityLabel.length() > 0 && locationState.length() > 0 && locationCountry.length() > 0 && prefs.getBool("located", false);
   timeClient.setTimeOffset(utcOffsetSeconds);
+  clockTimezoneReady = prefs.getBool("clockTZReady", false);
 
   // Start setup AP only when provisioning is needed. Use the LAST FOUR hexadecimal characters
   // of the STA Wi-Fi MAC address (the last two bytes as displayed).
@@ -662,6 +697,7 @@ void loop() {
     if (!wifiWasConnected) {
       Serial.println("Wi-Fi connected: " + WiFi.SSID() + " IP: " + WiFi.localIP().toString());
       wifiWasConnected = true;
+      clockTimezoneAttempted = false;
     }
   } else {
     if (wifiWasConnected) {
@@ -707,6 +743,7 @@ void loop() {
     }
     ArduinoOTA.handle();
     timeClient.update();
+    syncClockTimezone();
   }
 
   // After provisioning, recover access if BOTH saved networks stay unreachable.
@@ -747,24 +784,17 @@ void loop() {
     } else {
       setupConnectedAt = 0;
     }
-    if (setupRequired) {
-      if (millis() - lastFrameTime >= 1000) {
-        lastFrameTime = millis();
-        drawFirstTimeSetupScreen();
-      }
-      return;
-    }
   }
 
   // Keep the boot logo on screen until the initial connection or recovery.
   // Network retries, captive DNS and the web server continue running above.
-  if (startupWiFiPending && WiFi.status() != WL_CONNECTED && !recoveryAPActive) return;
+  if (startupWiFiPending && WiFi.status() != WL_CONNECTED && !recoveryAPActive && !setupRequired) return;
   if (recoveryAPActive) startupWiFiPending = false;
 
   // During an active Wi-Fi outage, keep recovery instructions visible.
   // Count three short taps to hide only the recovery screen.
   // Keep the hotspot, web server and Wi-Fi retries running.
-  if (recoveryAPActive && WiFi.status() != WL_CONNECTED && !recoveryDisplayDismissed) {
+  if ((setupRequired || (recoveryAPActive && WiFi.status() != WL_CONNECTED)) && !recoveryDisplayDismissed) {
     const unsigned long now = millis();
     const bool touched = digitalRead(TTP_PIN) == HIGH;
     if (recoveryTapCount && now - recoveryLastTap > 700) recoveryTapCount = 0;
@@ -788,7 +818,8 @@ void loop() {
     }
     if (millis() - lastFrameTime >= 1000) {
       lastFrameTime = millis();
-      drawWiFiRecoveryScreen();
+      if (setupRequired) drawFirstTimeSetupScreen();
+      else drawWiFiRecoveryScreen();
     }
     return;
   }
@@ -1094,14 +1125,7 @@ void fetchWeather() {
 
       // OpenWeatherMap returns the offset for the coordinates, including DST where applicable.
       // Retain the last known offset in NVS for offline clock display.
-      if (!doc["timezone"].isNull()) {
-        int locationOffset = doc["timezone"].as<int>();
-        if (locationOffset >= -43200 && locationOffset <= 50400 && locationOffset != utcOffsetSeconds) {
-          utcOffsetSeconds = locationOffset;
-          timeClient.setTimeOffset(utcOffsetSeconds);
-          prefs.putInt("utcOffset", utcOffsetSeconds);
-        }
-      }
+      // Clock timezone is managed independently of weather location.
       int wid = doc["weather"][0]["id"];
       mapOWMCondition(wid, currentCondition, weatherIcon);
     }
