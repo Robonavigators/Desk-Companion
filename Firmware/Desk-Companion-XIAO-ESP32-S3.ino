@@ -53,7 +53,11 @@ unsigned long setupConnectedAt = 0;
 const unsigned long SETUP_FINISH_DELAY_MS = 1800; // Allow browser save response to finish
 unsigned long lastWiFiAttempt = 0;
 bool trySecondaryNext = false;
+// Each network gets time to finish connecting before the next is tried.
 const unsigned long WIFI_RETRY_MS = 15000;
+// Do not make repeated connection calls while one attempt is running.
+bool wifiAttemptActive = false;
+bool wifiWasConnected = false;
 const unsigned long WIFI_RECOVERY_DELAY_MS = 30000;
 bool recoveryAPActive = false;
 bool recoveryDisplayDismissed = false;
@@ -71,7 +75,8 @@ unsigned long recoveryConnectedSince = 0;
 // Create a temporary hotspot so the user can fix Wi-Fi settings.
 void startRecoveryAP() {
   if (recoveryAPActive) return;
-  WiFi.mode(WIFI_AP_STA);  // Keep the STA interface available for reconnection.
+  // Turn on the setup hotspot without stopping station retries.
+  WiFi.mode(WIFI_AP_STA);
   WiFi.softAPConfig(IPAddress(192,168,4,1), IPAddress(192,168,4,1), IPAddress(255,255,255,0));
   if (WiFi.softAP(apSSID.c_str())) {
     captiveDns.start(CAPTIVE_DNS_PORT, "*", WiFi.softAPIP());
@@ -93,7 +98,7 @@ void stopRecoveryAP() {
   recoveryDisplayDismissed = false;
   recoveryTouchDown = false;
   recoveryTapCount = 0;
-  WiFi.mode(WIFI_STA);
+  // Do not reset a working station connection when closing the hotspot.
   Serial.println("Recovery AP OFF: station Wi-Fi connected");
 }
 
@@ -598,8 +603,16 @@ void setup() {
   Serial.println("Station MAC: " + WiFi.macAddress());
   if (setupRequired) startRecoveryAP();
   wifiOfflineSince = millis();  // First outage window starts after boot.
-  if (wifiSSID.length()) WiFi.begin(wifiSSID.c_str(), wifiPassword.c_str());
-  else if (wifiSSID2.length()) WiFi.begin(wifiSSID2.c_str(), wifiPassword2.c_str());
+  // Let our timed retry manager control which saved network is tried.
+  // Auto reconnect is disabled so it cannot race with switching networks.
+  WiFi.setAutoReconnect(false);
+  if (wifiSSID.length()) {
+    WiFi.begin(wifiSSID.c_str(), wifiPassword.c_str());
+    wifiAttemptActive = true;
+  } else if (wifiSSID2.length()) {
+    WiFi.begin(wifiSSID2.c_str(), wifiPassword2.c_str());
+    wifiAttemptActive = true;
+  }
   lastWiFiAttempt = millis();
   trySecondaryNext = !wifiSSID.isEmpty() && !wifiSSID2.isEmpty();
   setupWebServer();
@@ -638,18 +651,45 @@ void loop() {
     return;
   }
 
-  // Try the preferred network, then the backup every 15 seconds when disconnected.
-  // During initial provisioning, the AP stays on until a connection succeeds.
-  if (WiFi.status() != WL_CONNECTED && (wifiSSID.length() || wifiSSID2.length()) &&
-      millis() - lastWiFiAttempt >= WIFI_RETRY_MS) {
-    lastWiFiAttempt = millis();
-    const bool useBackup = (trySecondaryNext && wifiSSID2.length()) || !wifiSSID.length();
-    WiFi.disconnect(false);
-    if (useBackup) WiFi.begin(wifiSSID2.c_str(), wifiPassword2.c_str());
-    else WiFi.begin(wifiSSID.c_str(), wifiPassword.c_str());
-    trySecondaryNext = !trySecondaryNext;
+  // ==================================================
+  // RECONNECT TO SAVED WI-FI NETWORKS
+  // ==================================================
+  // A network gets 15 seconds to connect. If it cannot connect,
+  // try the other saved network (or try the same one again).
+  // This also runs while the recovery hotspot is switched on.
+  const bool wifiConnected = WiFi.status() == WL_CONNECTED;
+  if (wifiConnected) {
+    wifiAttemptActive = false;
+    if (!wifiWasConnected) {
+      Serial.println("Wi-Fi connected: " + WiFi.SSID() + " IP: " + WiFi.localIP().toString());
+      wifiWasConnected = true;
+    }
+  } else {
+    if (wifiWasConnected) {
+      Serial.println("Wi-Fi disconnected; trying saved networks again");
+      wifiWasConnected = false;
+      // Reconnect promptly after an established connection is lost.
+      wifiAttemptActive = false;
+      lastWiFiAttempt = millis() - WIFI_RETRY_MS;
+      trySecondaryNext = false;
+    }
+    if ((wifiSSID.length() || wifiSSID2.length()) &&
+        (!wifiAttemptActive || millis() - lastWiFiAttempt >= WIFI_RETRY_MS)) {
+      const bool useBackup = wifiSSID.isEmpty() ||
+                             (trySecondaryNext && wifiSSID2.length());
+      const String &nextSSID = useBackup ? wifiSSID2 : wifiSSID;
+      const String &nextPassword = useBackup ? wifiPassword2 : wifiPassword;
+      // Disconnect only when starting the next timed attempt, not on every loop.
+      WiFi.disconnect(false);
+      WiFi.begin(nextSSID.c_str(), nextPassword.c_str());
+      lastWiFiAttempt = millis();
+      wifiAttemptActive = true;
+      trySecondaryNext = !useBackup && wifiSSID2.length();
+      Serial.println("Wi-Fi: attempting " + String(useBackup ? "backup" : "primary") +
+                     " network " + nextSSID);
+    }
   }
-  if (WiFi.status() == WL_CONNECTED) {
+  if (wifiConnected) {
     startupWiFiPending = false;
     // Start local ArduinoOTA and the dashboard network name once.
     if (!otaStarted) {
@@ -1478,8 +1518,12 @@ void setupWebServer() {
     prefs.putString("wifiSSID", wifiSSID);
     prefs.putString("wifiPass", wifiPassword);
     jsonReply(200, "Wi-Fi saved; attempting connection");
+    // A new saved password should be tried immediately and given a full window.
     WiFi.disconnect(false);
     WiFi.begin(wifiSSID.c_str(), wifiPassword.c_str());
+    lastWiFiAttempt = millis();
+    wifiAttemptActive = true;
+    trySecondaryNext = wifiSSID2.length() > 0;
   });
   server.on("/api/wifi2", HTTP_POST, []() {
     if (!authorizeWrite()) return;
@@ -1498,7 +1542,12 @@ void setupWebServer() {
     prefs.putString("wifiSSID2", wifiSSID2);
     prefs.putString("wifiPass2", wifiPassword2);
     jsonReply(200, "Backup Wi-Fi saved; will be used when primary is unavailable");
-    if (WiFi.status() != WL_CONNECTED) lastWiFiAttempt = millis() - WIFI_RETRY_MS;
+    if (WiFi.status() != WL_CONNECTED) {
+      // Try the newly saved backup on the next loop, without interrupting
+      // the primary while it is already connected.
+      wifiAttemptActive = false;
+      trySecondaryNext = true;
+    }
   });
   server.on("/api/weather", HTTP_POST, []() {
     if (!authorizeWrite()) return;
