@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: desk-companion-firmware-publish
@@ -138,3 +138,21 @@ jobs:
           fi
           git commit -m "chore(firmware): update Desk-Companion C3 and S3 merged images"
           git push origin HEAD:main
+
+      - name: Publish GitHub firmware release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="firmware-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+          (cd output && sha256sum desk-companion-c3-merged.bin desk-companion-s3-merged.bin > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+          gh release create "$tag" \
+            output/desk-companion-c3-merged.bin \
+            output/desk-companion-s3-merged.bin \
+            output/SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Desk-Companion firmware build ${GITHUB_RUN_NUMBER} (attempt ${GITHUB_RUN_ATTEMPT})" \
+            --notes "Validated merged USB flash images for XIAO ESP32-C3 (4 MB) and ESP32-S3 (8 MB). Flash at offset 0x0. These are not OTA application images. Source commit: $GITHUB_SHA." \
+            --latest
