@@ -86,11 +86,51 @@ jobs:
               print(f'Validated {name}: {len(data):,} bytes')
           PY
 
+      - name: Collect and verify individual flash images
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, hashlib
+          from pathlib import Path
+          for board in ('C3', 'S3'):
+              build = Path('build') / board
+              merged = (Path('output') / f'desk-companion-{board.lower()}-merged.bin').read_bytes()
+              dest = Path('output/Desk-Companion') / f'ESP32-{board}'
+              dest.mkdir(parents=True, exist_ok=True)
+              parts = []
+              for suffix, name, offset in (
+                  ('.ino.bootloader.bin', 'bootloader.bin', 0x0),
+                  ('.ino.partitions.bin', 'partitions.bin', 0x8000),
+                  ('.ino.bin', 'firmware.bin', 0x10000),
+              ):
+                  matches = list(build.glob('*' + suffix))
+                  if len(matches) != 1:
+                      raise SystemExit(f'{board}: expected one {suffix}, found {matches}')
+                  data = matches[0].read_bytes()
+                  if not data or merged[offset:offset+len(data)] != data:
+                      raise SystemExit(f'{board}: {name} does not match merged image at {offset:#x}')
+                  (dest / name).write_bytes(data)
+                  parts.append({'path': name, 'offset': offset, 'sha256': hashlib.sha256(data).hexdigest()})
+              candidates = list((Path.home() / '.arduino15/packages/esp32/hardware/esp32/3.3.3').rglob('boot_app0.bin'))
+              for candidate in candidates:
+                  data = candidate.read_bytes()
+                  if data and merged[0xe000:0xe000+len(data)] == data:
+                      (dest / 'boot_app0.bin').write_bytes(data)
+                      parts.append({'path': 'boot_app0.bin', 'offset': 0xe000, 'sha256': hashlib.sha256(data).hexdigest()})
+                      break
+              else:
+                  raise SystemExit(f'{board}: boot_app0.bin could not be verified against merged image')
+              parts.sort(key=lambda part: part['offset'])
+              (dest / 'flash-layout.json').write_text(json.dumps({'chipFamily': 'ESP32-' + board, 'parts': parts}, indent=2) + '\n')
+          PY
+          (cd output && zip -r desk-companion-separated-firmware.zip Desk-Companion)
+
       - name: Upload compiled firmware for inspection
         uses: actions/upload-artifact@v5
         with:
           name: desk-companion-merged-firmware
-          path: output/*.bin
+          path: output/
           if-no-files-found: error
 
       - name: Check website publish credential
@@ -122,6 +162,8 @@ jobs:
           test -f "$destination/desk-companion-s3-merged.bin"
           cp output/desk-companion-c3-merged.bin "$destination/desk-companion-c3-merged.bin"
           cp output/desk-companion-s3-merged.bin "$destination/desk-companion-s3-merged.bin"
+          mkdir -p "$destination/Desk-Companion"
+          cp -R output/Desk-Companion/. "$destination/Desk-Companion/"
 
       - name: Commit and push firmware replacements
         working-directory: website
@@ -131,7 +173,8 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add tools/Firmware/desk-companion-c3-merged.bin \
-                  tools/Firmware/desk-companion-s3-merged.bin
+                  tools/Firmware/desk-companion-s3-merged.bin \
+                  tools/Firmware/Desk-Companion/
           if git diff --cached --quiet; then
             echo "Both published binaries are already up to date."
             exit 0
@@ -146,10 +189,11 @@ jobs:
         run: |
           set -euo pipefail
           tag="firmware-build-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
-          (cd output && sha256sum desk-companion-c3-merged.bin desk-companion-s3-merged.bin > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+          (cd output && sha256sum desk-companion-c3-merged.bin desk-companion-s3-merged.bin desk-companion-separated-firmware.zip > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
           gh release create "$tag" \
             output/desk-companion-c3-merged.bin \
             output/desk-companion-s3-merged.bin \
+            output/desk-companion-separated-firmware.zip \
             output/SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" \
             --target "$GITHUB_SHA" \
