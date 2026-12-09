@@ -1,4 +1,4 @@
-/
+/*
   Desk-Companion Lite - XIAO ESP32-S3 / WebServer edition
   Open-source friendly: no personal data, default network credentials, or API keys.
   Required libraries: U8g2, ArduinoJson 7, NTPClient; ESP32 Arduino core.
