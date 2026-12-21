@@ -9,7 +9,7 @@
 
 **An open-source ESP32 desktop companion featuring 66 animated emotions, live weather, a smart clock, capacitive touch controls, and a professional web dashboard.**
 
-Designed and developed by **Rayyan Sharfaz Sait**, **A Robonavigators Project**[(https://robonavigators-io.vercel.app/)]
+Designed and developed by **Rayyan Sharfaz Sait** , **A Robonavigators Project**
 ## About
 
 Desk-Companion is an interactive desktop device powered by the Seeed Studio XIAO ESP32-C3 or the XIAO ESP32-S3.
